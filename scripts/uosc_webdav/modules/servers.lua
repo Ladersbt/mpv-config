@@ -11,6 +11,9 @@
 local mp = require 'mp'
 local mp_utils = require 'mp.utils'
 local msg = require 'mp.msg'
+-- match_url 派生复用 server_ctx（单向依赖：servers → options，无循环；
+-- options.lua 只依赖 mp.options，先于本模块加载或经 require 自动就位）
+local options = require "modules.options"
 
 local M = {}
 
@@ -334,6 +337,78 @@ function M.save(list)
     os.remove(tmp_path)
     msg.error("替换服务器配置失败：" .. conf_path)
     return false, "rename_error"
+end
+
+-- ============ URL 反查（历史直开恢复播放上下文用） ============
+
+--- 从一条（可能带凭据的）WebDAV 媒体 URL 反查所属服务器并推导父目录。
+--- 历史菜单/收藏等入口直开 WebDAV 视频时（uosc_history 的 loadfile replace），
+--- file-loaded 钩子用本函数判断「这条 URL 是否属于已配置的服务器」，命中才启动
+--- 播放上下文恢复。
+---
+--- 处理规则（与既有代码的关键差异，勿混用）：
+---   · 剥 userinfo 取 authority 内最后一个 @：auth_prefix（options.lua）对
+---     user/pass 不做 URL 编码，user 为邮箱（含裸 @，如坚果云——用户名即邮箱）时
+---     authority 含 2 个 @——首 @ 切分会得到错误主机，前缀匹配必败，恢复静默
+---     不触发。末 @ 切分才是 RFC 3986 语义（host 不可能含 @），对单 @/无 @ 形态
+---     行为不变。注意 main.lua 剪贴板导入 / options.server_ctx 里的首 @ 写法解析
+---     的是「用户粘贴的整串 URL」，与本场景（解析 auth_prefix 拼接产物）语义不同。
+---   · 父目录推导前先截掉 query/fragment：防 …/EP01.mkv?token=abc/def 被
+---     切成 …?token=abc/。保持 URL 编码原文不 decode——dir_cache 键、PROPFIND
+---     目标、current_loaded_url 全体系都是 raw 形态，decoded 混入会错位。
+---   · 匹配用「最长 match_url 前缀」（同 subtitle.lua ctx_from_url 的 best_len
+---     语义——同 host:port 不同根不串）。根 /a/ 与 /ab/ 并存时 /abc/ 下的文件
+---     两台都不命中（match_url 强制补尾斜杠所致）→ 返回 nil 跳过恢复，安全方向
+---     （不误投凭据），与既有 ctx_from_url 同语义。
+---   · 返回的 parent_dir 为无凭据形态：凭据由 -u ctx.user:ctx.pass 单独携带
+---     （open_webdav_url 现状），菜单/缓存键全程不接触凭据（既有红线）。
+---
+--- @param list 服务器列表（state.servers，元素为 {name,url,user,pass}）
+--- @param url  待反查的完整 URL（如 mp path 属性原文，可带 userinfo）
+--- @return srv 命中的服务器表引用 | nil
+--- @return ctx  该服务器的派生量（options.server_ctx 结果）
+--- @return parent_dir 媒体文件父目录 URL（带尾斜杠，无凭据形态）
+function M.resolve_server(list, url)
+    if type(url) ~= "string" or url == "" or type(list) ~= "table" then return nil end
+    local protocol, rest = url:match("^(https?://)(.+)$")
+    if not protocol then return nil end
+    -- authority 只可能出现在第一个 / 之前（与 server_ctx 的切法一致）
+    local authority, path = rest:match("^([^/]*)(/.*)$")
+    if not authority or authority == "" then return nil end
+    -- http://host（无 path）形态连一条 match_url（都带尾斜杠）的前缀都不可能命中
+
+    -- 有 userinfo 时取最后一个 @ 之后的部分（@([^@]+)$ 的匹配终点
+    -- 不可能越过另一个 @，即天然锚定最后一个 @）；形如 "xxx@"（@ 后无主机）
+    -- 直接判不匹配，绝不能把整段 authority 当主机做前缀比对
+    local hostport
+    if authority:find("@", 1, true) then
+        hostport = authority:match("@([^@]+)$")
+        if not hostport then return nil end
+    else
+        hostport = authority
+    end
+
+    -- 剥净后的 URL（query/fragment 保留原样，不参与前缀匹配失败的风险）
+    local bare = protocol .. hostport .. path
+
+    -- 最长前缀命中：每次按 srv 现算 server_ctx（列表会话内可增删改，
+    -- 任何预缓存都会在编辑后变陈旧 → 错凭据；file-loaded 单点调用，量级可忽略）
+    local best_srv, best_ctx, best_len = nil, nil, 0
+    for _, srv in ipairs(list) do
+        local ctx = options.server_ctx(srv)
+        if ctx and #ctx.match_url > best_len and bare:sub(1, #ctx.match_url) == ctx.match_url then
+            best_srv, best_ctx, best_len = srv, ctx, #ctx.match_url
+        end
+    end
+    if not best_srv then return nil end
+
+    -- 父目录推导前先截掉 query/fragment，再取最后一个 / 前的部分补尾斜杠。
+    -- 目录自身 URL（bare 恰为某台服务器根）无文件段 → 推导失败返回 nil
+    --（目录 URL 不可能作为「正在播放的文件」出现，见 open_webdav_url 的调用前提）
+    local clean = bare:match("^[^?#]*") or bare
+    local parent = clean:match("^(.*)/[^/]+$")
+    if not parent then return nil end
+    return best_srv, best_ctx, parent .. "/"
 end
 
 return M

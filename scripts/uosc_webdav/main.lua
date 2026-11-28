@@ -169,7 +169,6 @@ local state = {
     selected_files        = {},
     selected_dirs         = {},
     sync_playlist_sort    = false,
-    file_loaded_registered = false,
     -- 注意：这里**不再**有 menu_is_open。菜单是否开着一律实时读
     -- user-data/uosc/menu/type（uosc 在 Menu:init 写入、Menu:destroy 置 nil）。
     -- 脚本内缓存这个布尔副本没有必要（uosc 的 update-menu 本就只在同 type 时生效），
@@ -192,27 +191,12 @@ local state = {
     dir_sort   = {},
 }
 
---- 选中一台服务器：更新 current_server + 派生量缓存，重置浏览位置到其根目录。
---- dir_cache/dir_cursor/dir_sort 以完整 URL 为键，不同服务器天然隔离，无需清空。
---- 必须取消在途 PROPFIND：旧服务器的迟到响应会覆盖新会话状态，
---- 且后续操作会把新服务器凭据发往旧服务器主机（跨服务器凭据外泄）。
+--- 选中一台服务器（实现已下沉到 modules/browse.lua 的 M.select_server：
+--- 历史记录恢复播放上下文需要从 playback.lua 复用同一套切换语义，含取消在途 /
+--- 清浏览态 / 中止跨服务器批量删除）。此处保留同名局部转发，既有调用点行为不变。
 --- @param srv 服务器表（state.servers 中的引用）
 local function select_server(srv)
-    browse_mod.cancel_loading()
-    state.current_server = srv
-    state.current_loaded_url = ""
-    state.cached_dir_items = {}
-    state.is_delete_mode = false
-    state.selected_files = {}
-    state.selected_dirs = {}
-    state.last_visited_url = srv.url
-    -- 批量删除进行中切服务器：旧任务队列里的 URL 全属于旧服务器，
-    -- 继续跑会拿新凭据删旧 URL，直接放弃剩余队列
-    if state.delete_job.active then
-        state.delete_job.active = false
-        state.delete_job.queue = nil
-        mp.osd_message("⏹️ 已切换服务器，进行中的批量删除已取消", 3)
-    end
+    browse_mod.select_server(state, srv)
 end
 
 --- 按 name 精确匹配服务器（default_server 配置用 name 引用而非下标：

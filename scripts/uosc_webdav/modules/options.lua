@@ -11,6 +11,12 @@ M.opts = {
     pass = "password",
     default_sort = "name_asc",
     video_only = true,
+    -- 历史记录恢复播放上下文：从 uosc_history 历史菜单等入口直开 WebDAV 视频时，
+    -- 检测到「URL 命中已配置服务器且播放列表仅 1 条」则后台 PROPFIND 父目录，
+    -- 恢复浏览状态并重建播放列表 + 挂字幕。no = 关闭恢复流程，目录上下文与
+    -- 播放列表不再重建；字幕挂载维持钩子现状语义，不依赖本开关（非配置 URL
+    -- 仍零网络请求，闸门只是几次字符串前缀比较）。
+    history_restore = true,
     -- 多服务器（servers.json 的读取归一化见 modules/servers.lua）：
     -- persist_changes：菜单更改是否写盘（read_options 只认 yes/no，写错静默回落默认值）。
     --   可在服务器列表菜单勾选「💾 改动持久化」切换；开关自身状态始终写盘、不受门控

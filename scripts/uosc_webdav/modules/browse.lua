@@ -30,10 +30,49 @@ function M.cancel_loading()
     end
 end
 
+--- 选中一台服务器：更新 current_server + 派生量缓存，重置浏览位置到其根目录。
+--- dir_cache/dir_cursor/dir_sort 以完整 URL 为键，不同服务器天然隔离，无需清空。
+--- 必须取消在途 PROPFIND：旧服务器的迟到响应会覆盖新会话状态，且后续操作会把
+--- 新服务器凭据发往旧服务器主机（跨服务器凭据外泄）。历史记录恢复播放上下文
+--- 从 playback.lua 复用同一套切换语义（含取消在途 / 清浏览态 / 中止跨服务器批量删除）。
+--- @param state 全局状态表（与 init 注入的是同一张表，显式传参保证自包含）
+--- @param srv 服务器表（state.servers 中的引用）
+function M.select_server(state, srv)
+    M.cancel_loading()
+    state.current_server = srv
+    state.current_loaded_url = ""
+    state.cached_dir_items = {}
+    state.is_delete_mode = false
+    state.selected_files = {}
+    state.selected_dirs = {}
+    state.last_visited_url = srv.url
+    -- 批量删除进行中切服务器：旧任务队列里的 URL 全属于旧服务器，
+    -- 继续跑会拿新凭据删旧 URL，直接放弃剩余队列
+    if state.delete_job.active then
+        state.delete_job.active = false
+        state.delete_job.queue = nil
+        mp.osd_message("⏹️ 已切换服务器，进行中的批量删除已取消", 3)
+    end
+end
+
 --- 异步 PROPFIND 结果处理：成功更新状态并原地刷新菜单，失败渲染错误态菜单。
 --- ctx 为发起请求时的服务器派生量快照（闭包捕获——
 --- 等待响应期间用户可能已切换服务器，回调时刻的 state 属于新服务器）。
-local function handle_propfind_result(target_url, ctx, ok, res)
+--- on_ready（可选）：历史恢复路径的统一结果回调——设置后所有失败分支不再渲染
+--- 错误菜单（防恢复流程强开菜单，OSD 提示由回调方负责），改回调
+--- on_ready(false, hint)；成功分支在状态写回、渲染守卫之后回调 on_ready(true)。
+--- 被取消/被顶替的请求不会走到这里（open_webdav_url 回调里的代际守卫先行丢弃），
+--- 因此不会出现「取消后仍回调 on_ready」的路径。
+local function handle_propfind_result(target_url, ctx, ok, res, on_ready)
+    -- 失败出口统一收敛：on_ready 存在时回调而非渲染错误菜单
+    local function report_failure(hint)
+        if on_ready then
+            on_ready(false, hint)
+        else
+            ui.render_error(target_url, hint)
+        end
+    end
+
     if not ok or res.status ~= 0 then
         local code = ok and res.status or -1
         local hint
@@ -47,7 +86,7 @@ local function handle_propfind_result(target_url, ctx, ok, res)
         else hint = string.format("curl 错误码 %d", code) end
 
         msg.error("WebDAV curl error " .. tostring(code) .. ": " .. ((res and res.stderr) or ""))
-        ui.render_error(target_url, hint)
+        report_failure(hint)
         return
     end
 
@@ -59,22 +98,22 @@ local function handle_propfind_result(target_url, ctx, ok, res)
     local http_code = tonumber(http_code_str) or 0
 
     if     http_code == 401 then
-        ui.render_error(target_url, "认证失败 (401)，请检查用户名和密码")
+        report_failure("认证失败 (401)，请检查用户名和密码")
         return
     elseif http_code == 403 then
-        ui.render_error(target_url, "无访问权限 (403)")
+        report_failure("无访问权限 (403)")
         return
     elseif http_code == 404 then
-        ui.render_error(target_url, "路径不存在 (404)，请检查 WebDAV URL")
+        report_failure("路径不存在 (404)，请检查 WebDAV URL")
         return
     elseif http_code == 405 then
-        ui.render_error(target_url, "服务器不支持 PROPFIND (405)，请确认 WebDAV 服务已启用")
+        report_failure("服务器不支持 PROPFIND (405)，请确认 WebDAV 服务已启用")
         return
     elseif http_code >= 500 then
-        ui.render_error(target_url, string.format("服务器内部错误 (%d)", http_code))
+        report_failure(string.format("服务器内部错误 (%d)", http_code))
         return
     elseif http_code ~= 207 then
-        ui.render_error(target_url, string.format("意外的 HTTP 响应码 %d", http_code))
+        report_failure(string.format("意外的 HTTP 响应码 %d", http_code))
         return
     end
 
@@ -153,15 +192,26 @@ local function handle_propfind_result(target_url, ctx, ok, res)
     if mp.get_property_native("user-data/uosc/menu/type") == "webdav_browser" then
         ui.render()
     end
+    -- 恢复流程回调：状态已写回（cached_dir_items/current_loaded_url/last_visited_url），
+    -- 通知编排层（playback._restore_context）继续建列表/挂字幕。渲染守卫在前——
+    -- 菜单没开时只更新数据不渲染，回调时序不受影响。
+    if on_ready then on_ready(true) end
 end
 
 --- silent=true：不渲染 spinner 占位（供删除完成后的后台刷新使用）——
 --- 菜单已关时不强开（数据到达后本就有"菜单没开就不渲染"守卫），菜单开着则原地换新列表。
-function M.open_webdav_url(target_url, force_refresh, silent)
+--- opts（可选第 4 参，历史恢复路径专用；既有调用点均不传，行为不变）：
+---   quiet_render=true：缓存命中分支改为「菜单开着才渲染」（与 PROPFIND 路径尾部的
+---     守卫同款）——恢复流程只后台恢复浏览状态，不弹菜单；
+---   on_ready=fn(ok, hint)：PROPFIND 结果统一回调——缓存命中立即 ok=true（零网络）；
+---     失败 ok=false + 可读提示；被用户导航取消的请求不回调（代际守卫丢弃，静默降级）。
+function M.open_webdav_url(target_url, force_refresh, silent, opts)
     if not state.current_server then
         mp.osd_message("⚠️ 请先选择服务器", 2)
         return
     end
+    local on_ready = opts and opts.on_ready or nil
+    local quiet_render = opts and opts.quiet_render or false
     -- 发起时快照服务器派生量：异步回调到达时用户可能已切服务器，
     -- 闭包捕获保证 URL 拼接/凭据都用「发起时的那台」
     local ctx = options.server_ctx(state.current_server)
@@ -183,7 +233,15 @@ function M.open_webdav_url(target_url, force_refresh, silent)
         state.selected_files = {}
         state.selected_dirs = {}
         sort_mod.apply_sort()
-        ui.render()
+        if quiet_render then
+            -- 恢复流程专用：菜单开着才原地渲染，没开只更新数据、不弹菜单
+            if mp.get_property_native("user-data/uosc/menu/type") == "webdav_browser" then
+                ui.render()
+            end
+        else
+            ui.render()
+        end
+        if on_ready then on_ready(true) end
         return
     end
 
@@ -222,13 +280,15 @@ function M.open_webdav_url(target_url, force_refresh, silent)
         if not state.loading or state.loading.gen ~= my_gen then return end
         if state.loading.srv ~= state.current_server then return end
         state.loading = nil
-        handle_propfind_result(target_url, ctx, ok, res)
+        handle_propfind_result(target_url, ctx, ok, res, on_ready)
     end)
 
     if not handle then
         -- 启动失败：fn 仍会被异步调用指示失败，但此时 loading 已清空，守卫会丢弃
         state.loading = nil
-        if not silent then
+        if on_ready then
+            on_ready(false, "无法启动请求：" .. tostring(err))
+        elseif not silent then
             ui.render_error(target_url, "无法启动请求：" .. tostring(err))
         end
         return
