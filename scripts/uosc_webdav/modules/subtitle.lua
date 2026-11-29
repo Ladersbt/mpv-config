@@ -54,6 +54,34 @@ local function mount_subs(items)
     end
 end
 
+-- ======== 手动挂载（菜单「挂载」按钮入口） ========
+
+--- 从菜单手动挂载单个字幕文件并选中（条目「挂载」按钮入口，main.lua mount_sub 分支调用）。
+--- `cached` 标志：同一 URL 已添加过则直接选中已有轨，不叠加重复轨——重复点击、
+--- 或该字幕已被本模块 attach_subs_for 自动挂载过，两种场景都命中此去重，
+--- 与自动挂载路径天然互认（同一 play_url 形态，见 browse.lua 的 auth_prefix 拼接）。
+--- track-list 预查（track-list/N/external-filename）只为 OSD 措辞分流（区分「新挂载」与
+--- 「选中已有」），不是去重手段——去重完全由 sub-add cached 原生保证。
+--- mpv 对 http URL 轨返回的 external-filename 就是 play_url 原文（带凭据形态，
+--- 与比对值同形态），预查必然命中，「选中已有」措辞分流成立。
+function M.mount_single_sub(play_url, name)
+    local already = false
+    local count = mp.get_property_number("track-list/count") or 0
+    for i = 0, count - 1 do
+        if mp.get_property(string.format("track-list/%d/external-filename", i)) == play_url then
+            already = true
+            break
+        end
+    end
+    mp.commandv("sub-add", play_url, "cached", name)
+    if already then
+        mp.osd_message("ℹ️ 已选中已有字幕轨：" .. name, 2)
+    else
+        mp.osd_message("✅ 字幕已挂载：" .. name, 3)
+    end
+    msg.info((already and "选中已有字幕轨: " or "挂载字幕: ") .. name)
+end
+
 -- ======== 字幕文件夹扫描（通过 curl PROPFIND，异步） ========
 
 --- 从完整 URL 反解服务器上下文（protocol/domain/凭据）。

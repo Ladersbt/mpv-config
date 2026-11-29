@@ -135,7 +135,7 @@ end
 
 -- ================= 版本 =================
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 mp.commandv('script-message', 'uosc_webdav-version', VERSION)
 
 -- ================= 加载模块 =================
@@ -436,6 +436,23 @@ local function find_delete_target(v)
     return nil
 end
 
+--- 从条目主命令（value）中提取字幕文件的 play_url，回当前目录列表精确定位挂载目标。
+--- 与 find_delete_target 同款提取模式（不使用 event.index：搜索过滤后 index 与
+--- 全量列表错位；URL 是唯一键，不受过滤影响），只取文件条目（字幕不可能是目录），
+--- 返回形态直接服务挂载流程：mount_single_sub 需要 play_url + 显示名 name。
+--- find_delete_target 的返回形态含 file_url/is_dir，服务删除流程，两者各异。
+local function find_mount_target(v)
+    if not v then return nil end
+    local play_url = v:match('webdav%-play "(.-)"')
+    if not play_url then return nil end
+    for _, item in ipairs(state.cached_dir_items) do
+        if not item.is_dir and item.play_url == play_url then
+            return { play_url = item.play_url, name = item.name }
+        end
+    end
+    return nil
+end
+
 --- action 分流（activate 与 key 两条路径共用）。
 --- activate 事件的 action 是 name 字符串；key 事件的 selected_item.action 是 table。
 --- 这里统一收 name 字符串 + value，返回 true 表示已消费（不再执行条目主命令）。
@@ -465,6 +482,28 @@ local function dispatch_menu_action(action_name, value)
         if srv_name then
             mp.commandv("script-message", "webdav-server-test", srv_name)
         end
+        return true
+    elseif action_name == 'mount_sub' then
+        -- 字幕文件条目的「挂载」按钮（menu.lua sub_file_actions）。
+        -- 守卫顺序必须是「定位 → 空闲 → 关菜单 → 挂载」：空闲守卫（无媒体播放）放在
+        -- 关菜单之前，空闲时菜单保持打开、用户可继续浏览。
+        -- 值形态 = 条目主命令 script-message webdav-play "<play_url>"
+        local target = value and find_mount_target(value) or nil
+        if not target then
+            -- 理论不可达兜底（按钮可见 ⇒ 条目必在 cached_dir_items），
+            -- 与删除按钮兜底措辞对齐；菜单保持打开
+            mp.osd_message("⚠️ 无法定位字幕文件，请刷新目录后重试", 2)
+            return true
+        end
+        if (mp.get_property("path") or "") == "" then
+            mp.osd_message("⚠️ 没有正在播放的视频，无法挂载字幕", 2)
+            return true   -- 菜单保持打开，用户可继续浏览
+        end
+        -- 正常路径：先关菜单再挂载（与 webdav-play 激活路径的关闭先例同款消息）；
+        -- sub-add cached 原生去重（重复点击/已被自动挂载均选中已有轨不叠轨），
+        -- OSD 措辞分流（新挂载/选中已有）在 mount_single_sub 内部处理
+        mp.commandv("script-message-to", "uosc", "close-menu", "webdav_browser")
+        subtitle_mod.mount_single_sub(target.play_url, target.name)
         return true
     end
     return true  -- 未知 action 也返回 true（阻止执行条目主命令）；

@@ -90,13 +90,20 @@ local function base_menu(target_url, items)
     }
 end
 
---- 正常模式条目右侧的单删动作按钮（uosc item_actions）。
+--- 正常模式条目右侧的动作按钮（uosc item_actions）。
 --- outside：优先放菜单外侧，避免盖住条目的大小/时间 hint。
 --- filter_hidden：搜索过滤后隐藏按钮——过滤后 items 被 uosc 重排，
 --- 视觉位置与全量列表错位，隐藏按钮可避免误点（定位兜底见 main.lua find_delete_target）。
+---
+--- 字幕文件条目多一个「挂载」按钮（main.lua dispatch_menu_action 的 mount_sub 分支），
+--- 位于删除按钮左侧紧贴菜单缘：uosc 的 actions 数组序 = 从菜单右缘向外左→右排列，
+--- actions[1] 恒为视觉最左。挂载与删除共享同一个 delete action 对象表——uosc 只读
+--- 渲染不修改，format_json 序列化无环引用问题。
+local mount_sub_action = { name = "mount_sub", icon = "add", label = "挂载字幕", filter_hidden = true }
 local delete_action = {
     { name = "delete", icon = "delete", label = "删除", filter_hidden = true },
 }
+local sub_file_actions = { mount_sub_action, delete_action[1] }
 
 --- 加载中占位菜单：spinner 条目 + 可选的返回上一级。
 --- 配合 browse.lua 的异步 PROPFIND：点击目录后立即渲染，数据到达后 update-menu 原地替换。
@@ -456,7 +463,10 @@ function M.render_menu()
                     hint  = combined_hint,
                     value = string.format("script-message webdav-play %q", item.play_url),
                     keep_open = false,
-                    actions = delete_action,
+                    -- 字幕文件条目 = [挂载][删除] 双按钮（is_sub 由 browse.lua 按 sub_exts
+                    -- 在 PROPFIND 解析期写入，与自动挂载同源）；其余文件仍是单删除按钮。
+                    -- 删除模式行不经过此分支（勾选行无 actions）。
+                    actions = item.is_sub and sub_file_actions or delete_action,
                     actions_place = "outside",
                 })
             end
