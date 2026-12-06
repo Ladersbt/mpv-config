@@ -2,6 +2,8 @@
 
 local M = {}
 
+local collate = require "modules.collate"
+
 function M.url_decode(str)
     str = string.gsub(str, "+", " ")
     str = string.gsub(str, "%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
@@ -50,7 +52,18 @@ function M.copy_items(src)
     return dst
 end
 
+--- 名称比较（a 是否排在 b 前）：Windows 下与资源管理器一致（中文拼音、
+--- 数字段按数值、英文大小写不敏感）；原生比较器不可用时回退纯 Lua 自然排序。
 function M.natural_compare(a, b)
+    if collate.available then
+        return collate.compare(a, b) < 0
+    end
+    return M.natural_compare_lua(a, b)
+end
+
+--- 纯 Lua 自然排序：ASCII 大小写归一 + 文本/数字块交替比较。
+--- collate 不可用时的回退实现。
+function M.natural_compare_lua(a, b)
     local function split(s)
         local t = {}
         for text, num in s:lower():gmatch("(%D*)(%d*)") do

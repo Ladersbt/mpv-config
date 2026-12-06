@@ -15,6 +15,7 @@ c                script-message webdav-cycle-sort                               
   main.lua        — 入口（初始化 + 消息处理器）
   modules/
     browse.lua      WebDAV 目录获取与解析
+    collate.lua     名称排序区域比较器（Windows 资源管理器规则）
     delete.lua      文件/文件夹删除
     menu.lua        uosc 菜单渲染
     options.lua     配置与常量
@@ -135,7 +136,7 @@ end
 
 -- ================= 版本 =================
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 mp.commandv('script-message', 'uosc_webdav-version', VERSION)
 
 -- ================= 加载模块 =================
