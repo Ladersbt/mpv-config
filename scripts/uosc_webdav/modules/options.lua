@@ -1,6 +1,7 @@
 -- modules/options.lua — 配置与常量
 
 local opt = require 'mp.options'
+local utils = require "modules.utils"
 
 local M = {}
 
@@ -28,11 +29,17 @@ M.opts = {
 
 opt.read_options(M.opts, "uosc_webdav")
 
--- 字幕文件夹名称（供 M.attach_subs_from_folders 识别）
+-- 字幕文件夹名称（供 subtitle.lua 识别）
 M.sub_dir_names = {
     "sub", "subs", "subtitle", "subtitles",
     "字幕", "外挂字幕", "外挂",
     "sc", "tc", "jpsc", "jptc", "chs", "cht",
+}
+
+-- 外挂音轨文件夹名称（对齐 mpv.conf audio-file-paths 常见命名，供 subtitle.lua 识别）
+M.audio_dir_names = {
+    "audio", "audios", "audio 5.1", "audios 5.1", "audio 7.1", "audios 7.1",
+    "音轨", "外挂", "外挂音轨",
 }
 
 -- 扩展名常量
@@ -46,11 +53,25 @@ M.audio_exts = {
     mp3 = true, flac = true, aac = true, ogg = true, opus = true,
     wav = true, m4a = true, ape = true, wma = true, alac = true,
     mka = true, dts = true, ac3 = true,
+    eac3 = true, thd = true, dtshd = true,
 }
 
 M.sub_exts = {
     srt = true, ass = true, ssa = true, vtt = true, txt = true,
     sup = true, sub = true, idx = true, smi = true, lrc = true,
+}
+
+-- 纯元数据 / 字体 / 校验 / 种子等辅助文件扩展名（video_only=no 时也绝不聚入播放列表）
+M.non_media_aux_exts = {
+    nfo = true, xml = true, json = true, cue = true, log = true,
+    sfv = true, md5 = true, sha1 = true, torrent = true,
+    ttf = true, otf = true, ttc = true, db = true, ini = true,
+}
+
+-- 外挂音轨语言优先级（日语优先，英语次之）
+M.alang = {
+    "japanese", "jpn", "jap", "ja", "jp",
+    "english", "eng", "en",
 }
 
 -- 字幕语言优先级
@@ -94,35 +115,43 @@ M.month_map = {
 ---   · domain 带凭据 → 菜单 hint 明文显示密码
 ---   · auth_prefix 不再是 match_url 前缀 → 字幕反查必然失败
 --- @param srv {url:string, user:string, pass:string}
---- @return {protocol:string, domain:string, user:string, pass:string, auth_prefix:string, match_url:string}|nil
+--- @return {protocol:string, domain:string, user:string, pass:string, has_auth:boolean, auth_prefix:string, match_url:string}|nil
 function M.server_ctx(srv)
     if type(srv) ~= "table" or type(srv.url) ~= "string" then return nil end
-    local protocol, rest = srv.url:match("^(https?://)(.*)$")
-    if not protocol or rest == "" then return nil end
-    -- userinfo 只可能出现在第一个 / 之前
-    local authority, path = rest:match("^([^/?#]*)(.*)$")
-    local url_user, url_pass = "", ""
-    local domain = authority
-    local at = authority:find("@", 1, true)
-    if at then
-        local creds = authority:sub(1, at - 1)
-        domain = authority:sub(at + 1)
-        local u, p = creds:match("^([^:]*):(.*)$")
-        if u then url_user, url_pass = u, p else url_user = creds end
+    local parsed = utils.parse_webdav_input_url(srv.url)
+    if not parsed then return nil end
+
+    local protocol = parsed.protocol
+    local domain   = parsed.hostport
+    local path     = parsed.tail
+
+    -- 显式配置的账号密码优先（内存/磁盘存明文，不做二次百分号解码）；没配时回落到 URL 内嵌凭据
+    local user = (srv.user ~= nil and srv.user ~= "") and srv.user or parsed.user
+    local pass = (srv.pass ~= nil and srv.pass ~= "") and srv.pass or parsed.pass
+    local has_auth = (user ~= "" or pass ~= "")
+
+    -- 有凭据时对 user/pass 做 RFC 3986 userinfo 编码，防邮箱 '@' 或密码特殊字符截断路径；
+    -- 匿名服务器不拼 '@'，消除畸形 http://:@domain 前缀。
+    local auth_prefix
+    if has_auth then
+        auth_prefix = protocol
+            .. utils.pct_encode_userinfo(user) .. ":"
+            .. utils.pct_encode_userinfo(pass) .. "@" .. domain
+    else
+        auth_prefix = protocol .. domain
     end
-    if domain == "" then return nil end
-    -- 显式配置的账号密码优先；没配时用 URL 里带的
-    local user = (srv.user ~= nil and srv.user ~= "") and srv.user or url_user
-    local pass = (srv.pass ~= nil and srv.pass ~= "") and srv.pass or url_pass
-    local match_url = protocol .. domain .. path
+
+    local pure_path = path:match("^[^?#]*") or path
+    local match_url = protocol .. domain .. pure_path
     if match_url:sub(-1) ~= "/" then match_url = match_url .. "/" end
     return {
-        protocol = protocol,
-        domain = domain,
-        user = user,
-        pass = pass,
-        auth_prefix = protocol .. user .. ":" .. pass .. "@" .. domain,
-        match_url = match_url,
+        protocol    = protocol,
+        domain      = domain,
+        user        = user,
+        pass        = pass,
+        has_auth    = has_auth,
+        auth_prefix = auth_prefix,
+        match_url   = match_url,
     }
 end
 

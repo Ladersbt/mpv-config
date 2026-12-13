@@ -3,6 +3,7 @@
 
 local msg = require 'mp.msg'
 local options = require "modules.options"
+local utils = require "modules.utils"
 
 local M = {}
 
@@ -47,8 +48,12 @@ function M.webdav_delete_async(url, is_dir, cb, srv)
         "curl", "-s",
         "-w", "\n---HTTP_CODE---%{http_code}",
         "-X", "DELETE",
-        "-u", ctx.user .. ":" .. ctx.pass,
     }
+    if ctx.has_auth then
+        -- 仅在服务器需要认证时附带 Basic Auth；匿名服务器不传 -u
+        table.insert(args, "-u")
+        table.insert(args, ctx.user .. ":" .. ctx.pass)
+    end
     if is_dir then
         table.insert(args, "-H")
         table.insert(args, "Depth: infinity")
@@ -80,7 +85,13 @@ function M.execute_single_delete(url, is_dir, name)
         if ok then
             mp.osd_message("✅ 已删除：" .. name, 3)
             msg.info("删除成功: " .. url)
-            state.dir_cache[dir_at_start] = nil
+            utils.invalidate_prefix_cache(state.dir_cache, dir_at_start)
+            utils.invalidate_prefix_cache(state.sub_folder_cache, dir_at_start)
+            if is_dir then
+                -- 删除子文件夹时，顺带失效该目录自身前缀缓存
+                utils.invalidate_prefix_cache(state.sub_folder_cache, url)
+                utils.invalidate_prefix_cache(state.dir_cache, url)
+            end
             if state.current_loaded_url == dir_at_start then
                 refresh_fn(dir_at_start, true)
             end
@@ -148,7 +159,8 @@ function M.execute_delete()
         if not state.delete_job.active then
             mp.osd_message(string.format("⏹️ 已取消删除（已完成 %d/%d）",
                 state.delete_job.done, state.delete_job.total), 4)
-            state.dir_cache[dir_at_start] = nil
+            utils.invalidate_prefix_cache(state.dir_cache, dir_at_start)
+            utils.invalidate_prefix_cache(state.sub_folder_cache, dir_at_start)
             if state.current_loaded_url == dir_at_start then
                 refresh_fn(dir_at_start, true)
             end
@@ -166,7 +178,8 @@ function M.execute_delete()
             -- （菜单已关则不强开，数据后台更新；开着则原地换新列表）
             render_result_fn(state.delete_job.success, state.delete_job.fail)
             mp.add_timeout(1.5, function()
-                state.dir_cache[dir_at_start] = nil
+                utils.invalidate_prefix_cache(state.dir_cache, dir_at_start)
+                utils.invalidate_prefix_cache(state.sub_folder_cache, dir_at_start)
                 if state.current_loaded_url == dir_at_start then
                     refresh_fn(dir_at_start, true)
                 end

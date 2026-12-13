@@ -20,6 +20,18 @@ function M.init(s)
     -- 排序切换走显式 realign 信号（set_realign_next_render），不经此判定。
     M._last_rendered_url = nil
     M._realign_latch = false
+    -- 仅在 render_menu 渲染正式文件列表时置 true；其余 webdav_browser 页面（loading/error/删除进度结果）置 false，
+    -- 防止 file-loaded 自动连播刷高亮时误把加载页或错误页刷回旧列表。
+    M._showing_normal_list = false
+end
+
+--- 菜单当前正停留在正式文件列表且未处于加载/删除中时，原地刷新菜单（实时同步「正在播放」高亮）。
+--- 同 URL 走 update-menu 原地更新，保留用户当前的滚动位置、搜索词与子菜单停留状态。
+function M.refresh_active_if_open()
+    if not M._showing_normal_list then return end
+    if state.loading or (state.delete_job and state.delete_job.active) then return end
+    if mp.get_property_native("user-data/uosc/menu/type") ~= "webdav_browser" then return end
+    M.render_menu()
 end
 
 --- 外部显式请求下一次 render_menu 强制走 open-menu 重建（光标归位，目前仅排序切换用）。
@@ -100,14 +112,17 @@ end
 --- actions[1] 恒为视觉最左。挂载与删除共享同一个 delete action 对象表——uosc 只读
 --- 渲染不修改，format_json 序列化无环引用问题。
 local mount_sub_action = { name = "mount_sub", icon = "add", label = "挂载字幕", filter_hidden = true }
+local mount_audio_action = { name = "mount_audio", icon = "add", label = "挂载音轨", filter_hidden = true }
 local delete_action = {
     { name = "delete", icon = "delete", label = "删除", filter_hidden = true },
 }
 local sub_file_actions = { mount_sub_action, delete_action[1] }
+local audio_file_actions = { mount_audio_action, delete_action[1] }
 
 --- 加载中占位菜单：spinner 条目 + 可选的返回上一级。
 --- 配合 browse.lua 的异步 PROPFIND：点击目录后立即渲染，数据到达后 update-menu 原地替换。
 function M.render_loading_menu(target_url)
+    M._showing_normal_list = false
     local items = {}
     local parent_url = parent_of(target_url)
     if parent_url then
@@ -132,6 +147,7 @@ end
 --- 加载失败菜单：错误说明 + 重试 + 返回上一级。
 --- 取代旧的"OSD 报错 5 秒 + 静默回旧目录"，错误原因在菜单内留痕。
 function M.render_error_menu(target_url, error_msg)
+    M._showing_normal_list = false
     local items = {
         {
             title = "❌ 加载失败",
@@ -165,6 +181,7 @@ end
 --- 独立 type 顶掉 webdav_browser（uosc 会先关掉旧菜单再开新的，不依赖任何脚本状态）；
 --- 无 callback：uosc 直接执行条目 value 并自动关闭。
 function M.render_single_delete_confirm(target)
+    M._showing_normal_list = false
     local menu = {
         type         = "webdav_delete_confirm",
         title        = "删除「" .. target.name .. "」？",
@@ -188,6 +205,7 @@ end
 
 --- 批量删除确认菜单（第二梯队确认：删除模式的"确认删除"点击后先到这里）。
 function M.render_batch_delete_confirm(count)
+    M._showing_normal_list = false
     local menu = {
         type         = "webdav_delete_confirm",
         title        = string.format("确认删除 %d 个项目？", count),
@@ -211,6 +229,7 @@ end
 --- 服务器删除确认菜单（服务器列表行的删除按钮 → 这里二次确认）。
 --- 与文件删除确认同 type（webdav_delete_confirm）：独占替换，互不嵌套。
 function M.render_server_delete_confirm(name)
+    M._showing_normal_list = false
     local menu = {
         type         = "webdav_delete_confirm",
         title        = "删除服务器「" .. name .. "」？",
@@ -235,6 +254,7 @@ end
 --- 用户删除进行中 Esc 关闭菜单后（menu_dismissed）不再强开；
 --- 进度过程仅靠日志跟踪，终态（完成/取消/失败）仍有 OSD 汇报。
 function M.render_delete_progress(done, total, name, ok_count, fail_count)
+    M._showing_normal_list = false
     if state.delete_job.menu_dismissed then return end
     local items = {
         {
@@ -258,6 +278,7 @@ end
 --- 批量删除结果菜单：短暂展示后由 delete.lua 延迟刷新目录。
 --- 与进度菜单同理：用户已手动关闭则不重开（终态 OSD 由 delete.lua 负责）。
 function M.render_delete_result(ok_count, fail_count)
+    M._showing_normal_list = false
     if state.delete_job.menu_dismissed then return end
     local items = {
         {
@@ -422,18 +443,31 @@ function M.render_menu()
 
     table.insert(items, M.separator_item())
 
+    -- 当前播放路径与无凭据规范 URL（供高亮与光标定位使用；strip_url_userinfo 兼容旧编码形态）
+    local current_path = mp.get_property("path") or ""
+    local active_bare_url = (current_path ~= "") and utils.strip_url_userinfo(current_path) or nil
+    local cursor_child_url = state.dir_cursor[state.current_loaded_url]
+    local cursor_index = nil
+    local active_index = nil
+    local first_entry_index = nil
+
     for _, item in ipairs(state.cached_dir_items) do
         if item.is_dir then
+            local is_active_dir = (active_bare_url ~= nil and active_bare_url:sub(1, #item.url) == item.url)
             if state.is_delete_mode then
                 local checkbox = state.selected_dirs[item.url] and "☑️" or "⬜"
-                table.insert(items, {
+                local row = {
                     title = checkbox .. " 📁 " .. item.name,
                     value = string.format("script-message webdav-toggle-dir %q", item.url),
                     keep_open = true
-                })
+                }
+                if is_active_dir then
+                    row.hint = "播放中"
+                end
+                table.insert(items, row)
             else
                 local time_hint = item.lastmod and utils.format_lastmod(item.lastmod, options.month_map) or ""
-                table.insert(items, {
+                local row = {
                     title = "📁 " .. item.name,
                     hint  = time_hint,
                     value = string.format("script-message webdav-open %q %q %q",
@@ -441,16 +475,37 @@ function M.render_menu()
                     keep_open = false,
                     actions = delete_action,
                     actions_place = "outside",
-                })
+                }
+                if is_active_dir then
+                    row.active = true
+                end
+                table.insert(items, row)
+            end
+            local row_idx = #items
+            if not first_entry_index then first_entry_index = row_idx end
+            -- 精确相等匹配子目录返回光标，避免子串误中前缀相似目录
+            if cursor_child_url and item.url == cursor_child_url then
+                cursor_index = row_idx
+            end
+            if is_active_dir and not active_index then
+                active_index = row_idx
             end
         else
+            local is_active = (current_path ~= "" and (
+                item.play_url == current_path
+                or (active_bare_url ~= nil and item.file_url == active_bare_url)
+            ))
             if state.is_delete_mode then
                 local checkbox = state.selected_files[item.file_url] and "☑️" or "⬜"
-                table.insert(items, {
+                local row = {
                     title = checkbox .. " " .. item.name,
                     value = string.format("script-message webdav-toggle-file %q", item.file_url),
                     keep_open = true
-                })
+                }
+                if is_active then
+                    row.hint = "播放中"
+                end
+                table.insert(items, row)
             else
                 local size_hint = item.size and utils.format_size(item.size) or ""
                 local time_hint = item.lastmod and utils.format_lastmod(item.lastmod, options.month_map) or ""
@@ -458,17 +513,33 @@ function M.render_menu()
                 if size_hint ~= "" then table.insert(hint_parts, size_hint) end
                 if time_hint ~= "" then table.insert(hint_parts, time_hint) end
                 local combined_hint = #hint_parts > 0 and table.concat(hint_parts, " | ") or ""
-                table.insert(items, {
+
+                -- 字幕主行直接触发 webdav-sub-click 挂载字幕（防误点掐断视频，且搜索过滤后 Enter 可直接挂载）；
+                -- 音频主行仍保留 webdav-play（听歌连播），右侧提供挂载音轨按钮；
+                -- 所有 actions 保持 filter_hidden = true，规避 uosc 视觉悬空与搜索态盲删陷阱。
+                local row_value = item.is_sub
+                    and string.format("script-message webdav-sub-click %q", item.play_url)
+                    or  string.format("script-message webdav-play %q", item.play_url)
+                local row_actions = item.is_sub and sub_file_actions
+                    or (item.is_audio and audio_file_actions or delete_action)
+
+                local row = {
                     title = item.icon .. " " .. item.name,
                     hint  = combined_hint,
-                    value = string.format("script-message webdav-play %q", item.play_url),
+                    value = row_value,
                     keep_open = false,
-                    -- 字幕文件条目 = [挂载][删除] 双按钮（is_sub 由 browse.lua 按 sub_exts
-                    -- 在 PROPFIND 解析期写入，与自动挂载同源）；其余文件仍是单删除按钮。
-                    -- 删除模式行不经过此分支（勾选行无 actions）。
-                    actions = item.is_sub and sub_file_actions or delete_action,
+                    actions = row_actions,
                     actions_place = "outside",
-                })
+                }
+                if is_active then
+                    row.active = true
+                end
+                table.insert(items, row)
+            end
+            local row_idx = #items
+            if not first_entry_index then first_entry_index = row_idx end
+            if is_active and not active_index then
+                active_index = row_idx
             end
         end
     end
@@ -482,16 +553,8 @@ function M.render_menu()
         })
     end
 
-    local selected_index = 1
-    local cursor_child_url = state.dir_cursor[state.current_loaded_url]
-    if cursor_child_url then
-        for idx, it in ipairs(items) do
-            if it.value and it.value:find(cursor_child_url, 1, true) then
-                selected_index = idx
-                break
-            end
-        end
-    end
+    -- 初始光标三级优先级：子目录返回记忆 > 正在播放条目/上级目录 > 首个文件区条目（空目录回退 1）
+    local selected_index = cursor_index or active_index or first_entry_index or 1
 
     local menu = base_menu(state.current_loaded_url, items)
     menu.selected_index  = selected_index
@@ -514,24 +577,29 @@ function M.render_menu()
     else
         local dir_count   = 0
         local audio_count = 0
+        local sub_count   = 0
         local other_count = 0
         for _, item in ipairs(state.cached_dir_items) do
             if item.is_dir then
                 dir_count = dir_count + 1
             elseif item.is_audio then
                 audio_count = audio_count + 1
+            elseif item.is_sub then
+                sub_count = sub_count + 1
             elseif not item.is_video then
                 other_count = other_count + 1
             end
         end
         local parts = {}
-        if dir_count   > 0 then table.insert(parts, string.format("📁 %d 个文件夹", dir_count))  end
+        if dir_count   > 0 then table.insert(parts, string.format("📁 %d 个文件夹", dir_count))   end
         if video_count > 0 then table.insert(parts, string.format("🎬 %d 个视频",   video_count)) end
-        if audio_count > 0 then table.insert(parts, string.format("🎵 %d 个音频",    audio_count)) end
-        if other_count > 0 then table.insert(parts, string.format("📄 %d 个其他文件",   other_count)) end
+        if audio_count > 0 then table.insert(parts, string.format("🎵 %d 个音频",   audio_count)) end
+        if sub_count   > 0 then table.insert(parts, string.format("💬 %d 个字幕",   sub_count))   end
+        if other_count > 0 then table.insert(parts, string.format("📄 %d 个其他文件", other_count)) end
         menu.footnote = #parts > 0 and table.concat(parts, "　") or "📂 空目录"
     end
 
+    M._showing_normal_list = true
     dispatch_menu(menu, is_new_content)
 end
 
@@ -542,6 +610,7 @@ end
 ---   + 新增 / 剪贴板导入 / 默认服务器管理 / 返回浏览。
 --- 密码绝不进菜单 JSON（mpv 的 verbose 日志会把菜单树全量落盘）——hint 只显示「已设置/未设置」。
 function M.render_servers_menu()
+    M._showing_normal_list = false
     local items = {}
     local default_name = options.opts.default_server
 
@@ -703,6 +772,7 @@ end
 --- @param ok     boolean 是否连通
 --- @param detail 说明串（成功=HTTP 状态，失败=错误原因）
 function M.render_server_test_result(name, ok, detail)
+    M._showing_normal_list = false
     local items = {
         {
             title = ok and "✅ 连接成功" or "❌ 连接失败",

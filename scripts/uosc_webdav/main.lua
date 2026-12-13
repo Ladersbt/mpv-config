@@ -136,7 +136,7 @@ end
 
 -- ================= 版本 =================
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 mp.commandv('script-message', 'uosc_webdav-version', VERSION)
 
 -- ================= 加载模块 =================
@@ -187,9 +187,10 @@ local state = {
         queue   = nil,
         menu_dismissed = false,  -- 删除进行中用户 Esc 关闭进度菜单后置位：后续进度/结果不再强开菜单
     },
-    dir_cache  = {},
-    dir_cursor = {},
-    dir_sort   = {},
+    dir_cache        = {},
+    sub_folder_cache = {},
+    dir_cursor       = {},
+    dir_sort         = {},
 }
 
 --- 选中一台服务器（实现已下沉到 modules/browse.lua 的 M.select_server：
@@ -225,6 +226,11 @@ delete_mod.init(state,
     function(done, total, name, ok, fail) menu_mod.render_delete_progress(done, total, name, ok, fail) end,
     function(ok, fail) menu_mod.render_delete_result(ok, fail) end)
 playback_mod.init(state)
+
+-- 菜单保持打开期间发生自动连播/切集时，原地同步高亮条与播放状态
+mp.register_event("file-loaded", function()
+    menu_mod.refresh_active_if_open()
+end)
 
 -- ================= 消息处理器 =================
 
@@ -318,7 +324,7 @@ mp.register_script_message("webdav-cycle-sort", function()
     state.dir_cursor[state.current_loaded_url] = nil
     sort_mod.apply_sort()
     mp.osd_message("📶 排序: " .. (options.sort_labels[sort_mod.get_sort_mode()] or sort_mod.get_sort_mode()), 2)
-    menu_mod.set_realign_next_render(true)  -- 排序切换 = 内容切换，光标回顶（列表头部是路径分隔行）
+    menu_mod.set_realign_next_render(true)  -- 排序切换 = 内容切换，按三级光标重定位（正在播放项优先，否则落首个文件/目录条目）；open-menu 重建会吞掉排序子菜单停留（点完回根列表，预期取舍）
     menu_mod.render_menu()
 end)
 
@@ -326,11 +332,15 @@ mp.register_script_message("webdav-set-sort", function(mode)
     sort_mod.set_sort_mode(mode)
     state.dir_cursor[state.current_loaded_url] = nil
     sort_mod.apply_sort()
-    menu_mod.set_realign_next_render(true)  -- 排序切换 = 内容切换，光标回顶；重建吞掉排序子菜单停留（点完回根列表，预期取舍）
+    menu_mod.set_realign_next_render(true)  -- 排序切换 = 内容切换，按三级光标重定位（正在播放项优先，否则落首个文件/目录条目）；重建吞掉排序子菜单停留（预期取舍）
     menu_mod.render_menu()
 end)
 
 mp.register_script_message("webdav-play", function(play_url)
+    -- 点播当前目录文件时清掉本目录旧的子目录返回记忆，避免后续连播重开菜单时被旧子目录抢走光标
+    if state.current_loaded_url ~= "" then
+        state.dir_cursor[state.current_loaded_url] = nil
+    end
     playback_mod.play_file(play_url)
 end)
 
@@ -412,12 +422,52 @@ end)
 -- 注意：菜单开闭状态**不再**在脚本里维护副本（原 menu_is_open 已移除，理由见
 -- state 定义处注释），任何「菜单是否开着」的判断都实时读该属性。
 
+--- 从命令行字符串 v 中提取指定命令前缀后的首个 %q 引号参数并反转义。
+--- 按引号转义状态机从 prefix 末尾的起始 '"' 逐字符扫描，遇 '\x' 反转义、'\"' 不提前闭合，
+--- 遇首个未转义闭合 '"' 立即返回还原串；既支持单参数命令，也支持多参数命令（如 webdav-open）。
+local function extract_first_q_arg(v, prefix)
+    if type(v) ~= "string" or type(prefix) ~= "string" then return nil end
+    local plen = #prefix
+    if v:sub(1, plen) ~= prefix then return nil end
+    if v:sub(plen + 1, plen + 1) ~= '"' then return nil end
+
+    local out = {}
+    local i = plen + 2
+    local len = #v
+    while i <= len do
+        local ch = v:sub(i, i)
+        if ch == "\\" then
+            local next_ch = v:sub(i + 1, i + 1)
+            if next_ch == "" then return nil end
+            out[#out + 1] = (next_ch == "n") and "\n" or next_ch
+            i = i + 2
+        elseif ch == '"' then
+            local after = v:sub(i + 1, i + 1)
+            if after == "" or after == " " then
+                return table.concat(out)
+            end
+            return nil
+        else
+            out[#out + 1] = ch
+            i = i + 1
+        end
+    end
+    return nil
+end
+
+--- 从条目主命令（value）中提取文件的 play_url。
+--- 同时兼容 webdav-play（视频/音频/普通文件）与 webdav-sub-click（字幕主行点击挂载）。
+local function extract_item_play_url(v)
+    return extract_first_q_arg(v, "script-message webdav-play ")
+        or extract_first_q_arg(v, "script-message webdav-sub-click ")
+end
+
 --- 从条目主命令（value）中提取 URL，回当前目录列表按 URL 精确定位删除目标。
 --- 不使用 event.index：uosc 搜索过滤后 items 被替换为过滤+重排的拷贝列表，
 --- index 与全量列表错位会定位到错误条目（误删文件）；URL 是唯一键，不受过滤影响。
 local function find_delete_target(v)
     if not v then return nil end
-    local play_url = v:match('webdav%-play "(.-)"')
+    local play_url = extract_item_play_url(v)
     if play_url then
         for _, item in ipairs(state.cached_dir_items) do
             if not item.is_dir and item.play_url == play_url then
@@ -426,7 +476,7 @@ local function find_delete_target(v)
         end
         return nil
     end
-    local dir_url = v:match('webdav%-open "(.-)"')
+    local dir_url = extract_first_q_arg(v, "script-message webdav-open ")
     if dir_url then
         for _, item in ipairs(state.cached_dir_items) do
             if item.is_dir and item.url == dir_url then
@@ -437,14 +487,9 @@ local function find_delete_target(v)
     return nil
 end
 
---- 从条目主命令（value）中提取字幕文件的 play_url，回当前目录列表精确定位挂载目标。
---- 与 find_delete_target 同款提取模式（不使用 event.index：搜索过滤后 index 与
---- 全量列表错位；URL 是唯一键，不受过滤影响），只取文件条目（字幕不可能是目录），
---- 返回形态直接服务挂载流程：mount_single_sub 需要 play_url + 显示名 name。
---- find_delete_target 的返回形态含 file_url/is_dir，服务删除流程，两者各异。
+--- 从条目主命令（value）中提取文件的 play_url，回当前目录列表精确定位挂载目标（字幕/音轨共用）。
 local function find_mount_target(v)
-    if not v then return nil end
-    local play_url = v:match('webdav%-play "(.-)"')
+    local play_url = extract_item_play_url(v)
     if not play_url then return nil end
     for _, item in ipairs(state.cached_dir_items) do
         if not item.is_dir and item.play_url == play_url then
@@ -453,6 +498,32 @@ local function find_mount_target(v)
     end
     return nil
 end
+
+--- 字幕挂载统一入口：供主行点击（webdav-sub-click）与右侧按钮（mount_sub）共用。
+--- 空闲守卫放在关菜单之前，确保无播放中视频时菜单保持打开、用户可继续浏览。
+local function mount_sub_by_play_url(play_url)
+    local target = nil
+    for _, item in ipairs(state.cached_dir_items) do
+        if not item.is_dir and item.play_url == play_url then
+            target = item
+            break
+        end
+    end
+    if not target then
+        mp.osd_message("⚠️ 无法定位字幕文件，请刷新目录后重试", 2)
+        return
+    end
+    if (mp.get_property("path") or "") == "" then
+        mp.osd_message("⚠️ 没有正在播放的视频，无法挂载字幕", 2)
+        return
+    end
+    mp.commandv("script-message-to", "uosc", "close-menu", "webdav_browser")
+    subtitle_mod.mount_single_sub(target.play_url, target.name)
+end
+
+mp.register_script_message("webdav-sub-click", function(play_url)
+    mount_sub_by_play_url(play_url)
+end)
 
 --- action 分流（activate 与 key 两条路径共用）。
 --- activate 事件的 action 是 name 字符串；key 事件的 selected_item.action 是 table。
@@ -485,26 +556,28 @@ local function dispatch_menu_action(action_name, value)
         end
         return true
     elseif action_name == 'mount_sub' then
-        -- 字幕文件条目的「挂载」按钮（menu.lua sub_file_actions）。
-        -- 守卫顺序必须是「定位 → 空闲 → 关菜单 → 挂载」：空闲守卫（无媒体播放）放在
-        -- 关菜单之前，空闲时菜单保持打开、用户可继续浏览。
-        -- 值形态 = 条目主命令 script-message webdav-play "<play_url>"
+        -- 字幕文件条目的「挂载」按钮（menu.lua sub_file_actions），复用主行点击入口
         local target = value and find_mount_target(value) or nil
         if not target then
-            -- 理论不可达兜底（按钮可见 ⇒ 条目必在 cached_dir_items），
-            -- 与删除按钮兜底措辞对齐；菜单保持打开
             mp.osd_message("⚠️ 无法定位字幕文件，请刷新目录后重试", 2)
             return true
         end
-        if (mp.get_property("path") or "") == "" then
-            mp.osd_message("⚠️ 没有正在播放的视频，无法挂载字幕", 2)
-            return true   -- 菜单保持打开，用户可继续浏览
+        mount_sub_by_play_url(target.play_url)
+        return true
+    elseif action_name == 'mount_audio' then
+        -- 音频文件条目的「挂载音轨」按钮（menu.lua audio_file_actions）。
+        -- 空闲守卫同样置于关菜单之前，无视频播放时保持菜单打开。
+        local target = value and find_mount_target(value) or nil
+        if not target then
+            mp.osd_message("⚠️ 无法定位音轨文件，请刷新目录后重试", 2)
+            return true
         end
-        -- 正常路径：先关菜单再挂载（与 webdav-play 激活路径的关闭先例同款消息）；
-        -- sub-add cached 原生去重（重复点击/已被自动挂载均选中已有轨不叠轨），
-        -- OSD 措辞分流（新挂载/选中已有）在 mount_single_sub 内部处理
+        if (mp.get_property("path") or "") == "" then
+            mp.osd_message("⚠️ 没有正在播放的视频，无法挂载音轨", 2)
+            return true
+        end
         mp.commandv("script-message-to", "uosc", "close-menu", "webdav_browser")
-        subtitle_mod.mount_single_sub(target.play_url, target.name)
+        subtitle_mod.mount_single_audio(target.play_url, target.name)
         return true
     end
     return true  -- 未知 action 也返回 true（阻止执行条目主命令）；
@@ -526,8 +599,8 @@ mp.register_script_message('menu-event', function(json)
         local v = event.value
         if v and v ~= "" then
             mp.command(v)
-            -- 仅播放文件需关菜单；目录导航/勾选等由 render_menu 的 update-menu 接管
-            if v:find("webdav-play", 1, true) then
+            -- 仅播放文件需关菜单（锚定命令前缀，防止文件名含 "webdav-play" 的字幕触发 webdav-sub-click 时误关）
+            if v:find("^script%-message webdav%-play ") then
                 mp.commandv("script-message-to", "uosc", "close-menu", "webdav_browser")
             end
         end
@@ -547,7 +620,7 @@ mp.register_script_message('menu-event', function(json)
             local v = sel.value
             if v and v ~= "" then
                 mp.command(v)
-                if v:find("webdav-play", 1, true) then
+                if v:find("^script%-message webdav%-play ") then
                     mp.commandv("script-message-to", "uosc", "close-menu", "webdav_browser")
                 end
             end
@@ -706,10 +779,21 @@ local function commit_server_draft(extra_note)
         -- 不能用新名（改名时新名 ≠ 当前名，current_server 会变幽灵指向被替换的旧表）
         local old_entry = state.servers[target_index]
         local old_name = old_entry and old_entry.name or nil
+        local old_ctx = old_entry and options.server_ctx(old_entry) or nil
+        local cred_or_url_changed = old_entry and (
+            old_entry.url ~= entry.url
+            or (old_entry.user or "") ~= (entry.user or "")
+            or (old_entry.pass or "") ~= (entry.pass or "")
+        )
         local was_current = state.current_server ~= nil
             and (state.current_server == old_entry
                  or (old_name ~= nil and state.current_server.name == old_name))
         state.servers[target_index] = entry
+        if cred_or_url_changed and old_ctx and old_ctx.match_url then
+            -- URL 或凭据变更时，按旧服务器根前缀失效目录与子目录缓存，防止残留旧密码 play_url
+            utils.invalidate_prefix_cache(state.dir_cache, old_ctx.match_url)
+            utils.invalidate_prefix_cache(state.sub_folder_cache, old_ctx.match_url)
+        end
         if was_current then
             select_server(entry)
         end
@@ -774,9 +858,13 @@ local function ask_server_fields()
     -- URL 步骤，若不剥，「名称」会变成含密码的串，进而进菜单 JSON / 列表 title /
     -- servers.json，违反「密码绝不进菜单 JSON」红线
     local function suggest_name_from_url(url)
+        local parsed = utils.parse_webdav_input_url(url)
+        if parsed and parsed.hostport ~= "" then
+            return parsed.hostport
+        end
         local without_scheme = url:gsub("^https?://", "")
-        local without_userinfo = without_scheme:gsub("^[^@/]*@", "")
-        local host = without_userinfo:match("^([^/]+)")
+        local without_userinfo = without_scheme:gsub("^.*@", "")
+        local host = without_userinfo:match("^([^/?#]+)")
         return host or ""
     end
 
@@ -816,42 +904,27 @@ local function ask_server_fields()
                 -- 账号/密码字段并从 URL 里剥掉——避免 domain 里带凭据、auth_prefix
                 -- 出现双份凭据，也避免密码随 URL 进菜单 hint / JSON 档。
                 if s.key == "url" then
-                    -- 拆分有副作用（写 user/pass），而下面的残余 @ 检查
-                    -- 可能拒绝这次输入。必须先快照，拒绝时还原——否则脏凭据留在草稿里，
-                    -- 用户重输正确地址后仍带着上次的凭据入库（比截断更隐蔽：地址对、账号错）。
-                    -- 注意不能简单清空：续填草稿里可能本就有用户之前填好的合法凭据。
-                    -- 维护提醒：本分支今后若新增任何写草稿的副作用，必须一并纳入这里的快照/还原。
+                    -- 拆分有副作用（写 user/pass），而缺失主机检查可能拒绝这次输入。
+                    -- 必须先快照，拒绝时还原——保留用户之前填好的合法凭据。
+                    -- 统一复用 utils.parse_webdav_input_url：同时支持邮箱 '@' 与 %XX 编码凭据。
                     local prev_user, prev_pass = server_draft.user, server_draft.pass
-                    local scheme, userinfo, rest = text:match("^(https?://)([^@/]+)@(.+)$")
-                    if scheme then
-                        local u, p = userinfo:match("^([^:]*):?(.*)$")
-                        if (not server_draft.user or server_draft.user == "") and u and u ~= "" then
-                            server_draft.user = u
+                    local parsed, parse_err = utils.parse_webdav_input_url(text)
+                    if parsed and parsed.had_userinfo then
+                        if (not server_draft.user or server_draft.user == "") and parsed.user ~= "" then
+                            server_draft.user = parsed.user
                         end
-                        if (not server_draft.pass or server_draft.pass == "") and p and p ~= "" then
-                            server_draft.pass = p
+                        if (not server_draft.pass or server_draft.pass == "") and parsed.pass ~= "" then
+                            server_draft.pass = parsed.pass
                         end
-                        text = scheme .. rest
-                    end
-                    -- 密码里含未编码 @ 时（user:p@ss@host），上面那条模式
-                    -- 只吃掉一段，剥完仍是 http://ss@host/ 这样的残余 @，会让 server_ctx
-                    -- 算出带凭据的 domain、认证必失败。必须拦下让用户重输，不能静默入库
-                    -- （剪贴板路径同款校验，两条路径行为必须一致）。
-                    if text:match("^https?://[^/]*@") then
-                        server_draft.user, server_draft.pass = prev_user, prev_pass  -- 回滚副作用
-                        mp.osd_message("❌ 密码里的 @ 需要 URL 编码写成 %40，或先清除本步再分开填账号密码；请重新输入地址", 5)
-                        -- 本步不接受这个值：重新问「地址」这一问（step 回退一格）。
-                        -- 不要动 submitted——submit 后控制台会因 keep_open=false 自动关闭并
-                        -- 触发旧输入框的 closed；保持 submitted=true 才能让那条 closed 认出
-                        -- 「这是正常提交路径」而不误报「已取消」并重开菜单（否则会顶掉新输入框；
-                        -- 置 false 会让 render_servers_menu 执行、菜单 forced
-                        -- keybinding 抢走 Enter，新输入框直接失效）。
+                        text = parsed.protocol .. parsed.hostport .. parsed.tail
+                        mp.osd_message("ℹ️ 地址里的账号密码已自动拆到后续步骤", 3)
+                    elseif parse_err == "missing_host" and text:find("@", 1, true) then
+                        server_draft.user, server_draft.pass = prev_user, prev_pass
+                        mp.osd_message("❌ 地址中 @ 后缺少有效主机名，请重新输入地址", 5)
+                        -- 本步不接受这个值：step 回退一格，保持 submitted=true 避免 closed 误判取消
                         step = step - 1
                         ask_next()
                         return
-                    end
-                    if scheme then
-                        mp.osd_message("ℹ️ 地址里的账号密码已自动拆到后续步骤", 3)
                     end
                 end
                 -- 名称留空（直接回车且默认值也为空）时仍走兜底
@@ -927,37 +1000,18 @@ mp.register_script_message("webdav-server-import-clipboard", function()
     end
     -- 容忍首尾空白（从浏览器地址栏复制常带换行）
     clip = clip:gsub("^%s+", ""):gsub("%s+$", "")
-    -- 不能用单条 Lua 模式解析，`([^@/]*)@?` 会回溯——遇到无凭据 URL 时
-    -- `[^@/]*` 先吞掉整段再回吐，host 被劈两半（http://192.168.1.50:5005/dav/
-    -- 会被拆成 host=5 + user=192.168.1.50）。改为手工切分：先剥协议，
-    -- 再只在「第一个 / 之前」找 @（userinfo 只可能出现在这个区间）。
-    local protocol, rest = clip:match("^(https?://)(.*)$")
-    if not protocol or rest == "" then
-        mp.osd_message("❌ 剪贴板内容不是合法 URL（需要 http(s)://[user:pass@]host/path/ 形态）", 4)
+    local parsed, parse_err = utils.parse_webdav_input_url(clip)
+    if not parsed then
+        if parse_err == "missing_host" then
+            mp.osd_message("❌ 剪贴板 URL 缺少主机名", 4)
+        else
+            mp.osd_message("❌ 剪贴板内容不是合法 URL（需要 http(s)://[user:pass@]host/path/ 形态）", 4)
+        end
         return
     end
-    local authority, path = rest:match("^([^/?#]*)(.*)$")
-    local user, pass = "", ""
-    local hostport = authority
-    local at = authority:find("@", 1, true)
-    if at then
-        local creds = authority:sub(1, at - 1)
-        hostport = authority:sub(at + 1)
-        -- 密码里可能含未编码的 @：以「第一个 : 之前」为用户名，其余整体当密码
-        local u, p = creds:match("^([^:]*):(.*)$")
-        if u then user, pass = u, p else user = creds end
-    end
-    if hostport == "" then
-        mp.osd_message("❌ 剪贴板 URL 缺少主机名", 4)
-        return
-    end
-    -- 密码里含未编码 @ 时（user:p@ss@host）拆完主机名仍残留 @，
-    -- 这种 URL 会让 server_ctx 算出带凭据的 domain。宁可让用户重输也不要静默产坏条目。
-    if hostport:find("@", 1, true) then
-        mp.osd_message("❌ 密码里的 @ 需要按 URL 编码写成 %40，或改用「新增服务器」分开填", 5)
-        return
-    end
-    local url = protocol .. hostport .. path
+    local user, pass = parsed.user, parsed.pass
+    local hostport = parsed.hostport
+    local url = parsed.protocol .. hostport .. parsed.tail
     if url:sub(-1) ~= "/" then url = url .. "/" end
     -- 名称默认取 host（剥掉端口更易读，但重名判断用完整 hostport 保证唯一）
     local host = hostport
@@ -1130,11 +1184,16 @@ mp.register_script_message("webdav-server-test", function(name)
         "--connect-timeout", "5",
         "-w", "\n---HTTP_CODE---%{http_code}",
         "-X", "PROPFIND",
-        "-u", ctx.user .. ":" .. ctx.pass,
-        "-H", "Depth: 0",
-        "--max-time", "10",
-        srv.url,
     }
+    if ctx.has_auth then
+        table.insert(args, "-u")
+        table.insert(args, ctx.user .. ":" .. ctx.pass)
+    end
+    table.insert(args, "-H")
+    table.insert(args, "Depth: 0")
+    table.insert(args, "--max-time")
+    table.insert(args, "10")
+    table.insert(args, srv.url)
     local handle = mp.command_native_async({
         name = "subprocess",
         playback_only = false,

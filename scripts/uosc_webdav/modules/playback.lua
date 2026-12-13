@@ -57,64 +57,112 @@ local function schedule_embedded_sub_select()
     end)
 end
 
+--- 按目标条目媒体类型收集可装配播放列表的同目录文件（同类型智能建表）。
+--- 供 M.play_file 与 build_playlist_around 共用，保证菜单点击与历史恢复建表结果完全一致。
+--- 规则矩阵：
+---   · 标准视频（is_video）：无论 video_only 真假，仅收同目录视频；
+---   · 标准音频（is_audio）：无论 video_only 真假，仅收同目录音频（音乐专辑可连播）；
+---   · 字幕（is_sub）或纯辅助文件（non_media_aux_exts）：返回空列表，走单文件不建表；
+---   · 其他/伪装扩展名：video_only=yes 返回空列表（单文件）；video_only=no 收集同小写扩展名的非辅助非字幕非音视频文件。
+--- @return table file_items, string icon_str, string file_label
+function M.collect_playlist_items(dir_items, target_item, video_only, sync_sort)
+    if type(dir_items) ~= "table" or type(target_item) ~= "table" or target_item.is_dir then
+        return {}, "🎬", video_only and "个视频" or "个文件"
+    end
+
+    local file_items = {}
+    local icon_str = "🎬"
+    local file_label = "个文件"
+
+    if target_item.is_video then
+        icon_str = "🎬"
+        file_label = "个视频"
+        for _, item in ipairs(dir_items) do
+            if not item.is_dir and item.is_video then
+                table.insert(file_items, item)
+            end
+        end
+    elseif target_item.is_audio then
+        icon_str = "🎵"
+        file_label = "首音频"
+        for _, item in ipairs(dir_items) do
+            if not item.is_dir and item.is_audio then
+                table.insert(file_items, item)
+            end
+        end
+    elseif target_item.is_sub then
+        return {}, "💬", "个字幕"
+    else
+        local target_ext = (target_item.name:match("%.([^%.]+)$") or ""):lower()
+        if target_ext ~= "" and options.non_media_aux_exts[target_ext] then
+            return {}, "📄", "个文件"
+        end
+        if video_only then
+            return {}, "🎬", "个视频"
+        end
+        icon_str = "🎬"
+        file_label = "个文件"
+        for _, item in ipairs(dir_items) do
+            if not item.is_dir and not item.is_sub and not item.is_video and not item.is_audio then
+                local ext = (item.name:match("%.([^%.]+)$") or ""):lower()
+                if not (ext ~= "" and options.non_media_aux_exts[ext]) and ext == target_ext then
+                    table.insert(file_items, item)
+                end
+            end
+        end
+    end
+
+    if #file_items > 0 and not sync_sort then
+        table.sort(file_items, function(a, b) return utils.natural_compare(a.name, b.name) end)
+    end
+    return file_items, icon_str, file_label
+end
+
 --- 以已加载并正在播放的目标文件为锚，重建完整播放列表（历史直开场景）。
---- 镜像 M.play_file 的装配逻辑（video_only 过滤 / 排序 / 标题映射 /
+--- 镜像 M.play_file 的装配逻辑（collect_playlist_items / 标题映射 /
 --- append + playlist-move 落位），唯一区别是不 loadfile 目标——
 --- 目标已在 playlist[0]（历史条目 replace 清表后仅剩它），直接以它为锚：
 --- append/move 是纯播放列表元数据操作，不中断当前播放、不重新缓冲。
 --- 调用前提：open_webdav_url 已成功恢复浏览状态（cached_dir_items 为目标目录）。
 --- @param play_url string 目标文件的带凭据播放 URL（mp path 原文）
 local function build_playlist_around(play_url)
-    -- 在恢复出的目录列表里定位目标条目（标题映射用；被删/被过滤时为 nil）
+    -- 跨形态锚点定位：兼容升级前存入 uosc_history 的旧编码/旧凭据 URL
+    local bare_url = utils.strip_url_userinfo(play_url)
     local target_item = nil
     for _, item in ipairs(state.cached_dir_items) do
-        if not item.is_dir and item.play_url == play_url then
+        if not item.is_dir and (item.play_url == play_url or (bare_url ~= nil and item.file_url == bare_url)) then
             target_item = item
             break
         end
     end
 
-    -- video_only 过滤：过滤式与 M.play_file 逐字一致。
-    -- 两态语义：video_only=yes 只含视频；video_only=no 含全部非目录文件
-    --（字幕/txt/zip 都计入）——恢复建出的列表与菜单点击 play_file 的建表
-    -- 结果完全一致，镜像即正确，不做额外收紧。
-    local file_items = {}
-    for _, item in ipairs(state.cached_dir_items) do
-        if not item.is_dir and (not options.opts.video_only or item.is_video) then
-            table.insert(file_items, item)
-        end
-    end
-
-    if not state.sync_playlist_sort then
-        table.sort(file_items, function(a, b) return utils.natural_compare(a.name, b.name) end)
-    end
+    local file_items, icon_str, file_label = M.collect_playlist_items(
+        state.cached_dir_items, target_item, options.opts.video_only, state.sync_playlist_sort
+    )
 
     -- 标题映射（play_file 同款，key 与播放列表中的 play_url 完全一致）：
-    -- uosc 播放列表菜单读取该表显示文件名而不是带凭据的完整链接。
-    -- 写在守卫之前（与 play_file 行序一致）：守卫失败路径（单文件目录、目标被过滤）
-    -- 也保证正在播放的条目不把凭据 URL 落进 uosc 列表显示。
+    -- uosc 播放列表菜单读取该表显示文件名而非带凭据的完整链接；写在守卫之前，
+    -- 守卫失败路径同样不让正在播放的条目把凭据 URL 落进列表显示。
+    -- 对 play_url（playlist[0] 原文）与 target_item.play_url 双写，确保历史旧 URL 形态也能正确显示标题。
     local title_map = mp.get_property_native('user-data/playlist_title_resolver/titles') or {}
     for _, item in ipairs(file_items) do
         title_map[item.play_url] = item.name
     end
     if target_item then
         title_map[play_url] = target_item.name
+        title_map[target_item.play_url] = target_item.name
     end
     mp.set_property_native('user-data/playlist_title_resolver/titles', title_map)
 
-    -- 重建守卫 1（对应 play_file 的 target_in_list 检查）：目标不在 file_items
-    --（目录里已删除/改名，或被 video_only 过滤，如网盘改后缀的 zip/pdf）→
-    -- 不建列表——与菜单点 zip 的行为语义相同（字幕挂载由 on_ready 调用方负责）
-    local target_in_list = false
-    local target_pos = 0
+    -- 按引用 item == target_item 定位，防止历史旧 URL 形态重复 append 当前播放项
+    local target_pos = nil
     for i, item in ipairs(file_items) do
-        if item.play_url == play_url then
-            target_in_list = true
+        if item == target_item then
             target_pos = i - 1
             break
         end
     end
-    if not target_in_list then
+    if target_pos == nil then
         msg.verbose("恢复：目标不在目录文件列表中，跳过播放列表重建")
         return
     end
@@ -142,15 +190,14 @@ local function build_playlist_around(play_url)
     -- OSD 提示与 play_file 保持一致：历史直开的观感与菜单点击相同
     local mode_hint = state.sync_playlist_sort
         and ("继承 WebDAV 目录排序: " .. options.sort_labels[sort_mod.get_sort_mode()]) or "名称 A→Z"
-    local file_label = options.opts.video_only and "个视频" or "个文件"
-    mp.osd_message("🎬 播放列表共 " .. #file_items .. " " .. file_label .. " [" .. mode_hint .. "]", 3)
+    mp.osd_message(icon_str .. " 播放列表共 " .. #file_items .. " " .. file_label .. " [" .. mode_hint .. "]", 3)
 end
 
 --- 历史直开（播放列表仅 1 条）时的播放上下文恢复编排。
 --- 前置：on_file_loaded 已确认 path 严格命中已配置服务器且 playlist-count == 1。
 --- 时序：让位守卫 → 切服务器 → 静默 PROPFIND 父目录 → on_ready 双守卫 →
---- 建列表 + 挂字幕 + 内封选轨。失败静默降级为单文件播放；让位仅放弃恢复
----（目录上下文/播放列表不重建），字幕兜底照挂（见让位分支注释）。
+--- 建列表 + 挂字幕/音轨 + 内封选轨。失败静默降级为单文件播放；让位仅放弃恢复
+---（目录上下文/播放列表不重建），字幕/音轨兜底照挂（见让位分支注释）。
 --- @param srv        resolve_server 命中的服务器表（state.servers 引用）
 --- @param parent_dir 目标父目录 URL（无凭据形态、带尾斜杠，resolve_server 推导）
 --- @param play_url   发起恢复时的完整播放 URL（带凭据，mp path 原文）
@@ -162,11 +209,12 @@ function M._restore_context(srv, parent_dir, play_url)
     -- open_webdav_url（含缓存命中分支）内部的 cancel_loading 会反向杀掉用户的
     -- 在途请求，菜单停在 spinner 永不更新。
     if state.loading ~= nil then
-        -- 让位放弃恢复，字幕兜底照挂（对每个命中服务器的 WebDAV URL 都 attach +
+        -- 让位放弃恢复，字幕与音轨兜底照挂（对每个命中服务器的 WebDAV URL 都 attach +
         -- 选轨，与钩子一贯语义一致）。注意此刻 cached_dir_items 可能属于别的
         -- 目录（在途加载尚未写回状态），同名平级字幕存在误挂可能——既有语义。
-        msg.verbose("恢复让位：有在途的目录加载，仅挂字幕不恢复上下文")
+        msg.verbose("恢复让位：有在途的目录加载，仅挂字幕与音轨不恢复上下文")
         subtitle_mod.attach_subs_for(play_url)
+        subtitle_mod.attach_audios_for(play_url)
         schedule_embedded_sub_select()
         return
     end
@@ -211,6 +259,7 @@ function M._restore_context(srv, parent_dir, play_url)
             -- 不重载当前文件，原地重建播放列表，再挂外挂字幕 + 内封选轨。
             build_playlist_around(play_url)
             subtitle_mod.attach_subs_for(play_url)
+            subtitle_mod.attach_audios_for(play_url)
             schedule_embedded_sub_select()
         end,
     })
@@ -246,6 +295,7 @@ local function on_file_loaded()
     -- 因此此处 count>1 恒为菜单点击路径，不进恢复。
     if (mp.get_property_number("playlist-count") or 0) > 1 then
         subtitle_mod.attach_subs_for(path)
+        subtitle_mod.attach_audios_for(path)
         schedule_embedded_sub_select()
         return
     end
@@ -265,6 +315,7 @@ local function on_file_loaded()
         M._restore_context(srv, parent_dir, path)
     else
         subtitle_mod.attach_subs_for(path)
+        subtitle_mod.attach_audios_for(path)
         schedule_embedded_sub_select()
     end
 end
@@ -289,16 +340,9 @@ function M.play_file(play_url)
         return
     end
 
-    local file_items = {}
-    for _, item in ipairs(state.cached_dir_items) do
-        if not item.is_dir and (not options.opts.video_only or item.is_video) then
-            table.insert(file_items, item)
-        end
-    end
-
-    if not state.sync_playlist_sort then
-        table.sort(file_items, function(a, b) return utils.natural_compare(a.name, b.name) end)
-    end
+    local file_items, icon_str, file_label = M.collect_playlist_items(
+        state.cached_dir_items, target_item, options.opts.video_only, state.sync_playlist_sort
+    )
 
     -- 先把每个条目的显示名写入标题映射表（key 与播放列表中的 play_url 完全一致）：
     -- uosc 播放列表菜单读取该表直接显示文件名，而不是带凭据的完整链接。
@@ -311,24 +355,21 @@ function M.play_file(play_url)
     title_map[play_url] = target_item.name
     mp.set_property_native('user-data/playlist_title_resolver/titles', title_map)
 
-    -- 目标被 video_only 过滤出播放列表（如网盘改后缀的 zip/pdf 视频）：
-    -- 单独播放，不建播放列表——否则下方 target_pos 匹配失败会错播排序第一的文件
-    local target_in_list = false
-    for _, item in ipairs(file_items) do
-        if item.play_url == play_url then target_in_list = true; break end
+    local target_pos = nil
+    for i, item in ipairs(file_items) do
+        if item == target_item then
+            target_pos = i - 1
+            break
+        end
     end
-    if not target_in_list then
+    if target_pos == nil then
+        -- 目标不在同类型播放列表范围内（如 metadata / video_only=yes 的伪装后缀 / 直开字幕）：单独播放
         mp.commandv("loadfile", play_url, "replace")
-        mp.osd_message("🎬 播放：" .. target_item.name, 2)
+        mp.osd_message(icon_str .. " 播放：" .. target_item.name, 2)
         return
     end
 
     if #file_items == 0 then return end
-
-    local target_pos = 0
-    for i, item in ipairs(file_items) do
-        if item.play_url == play_url then target_pos = i - 1; break end
-    end
 
     -- 先加载目标文件（立即播放正确文件，无闪烁），再追加其余文件，最后用 playlist-move 修正位置
     local target_idx = target_pos + 1
@@ -346,8 +387,7 @@ function M.play_file(play_url)
 
     local mode_hint = state.sync_playlist_sort
         and ("继承 WebDAV 目录排序: " .. options.sort_labels[sort_mod.get_sort_mode()]) or "名称 A→Z"
-    local file_label = options.opts.video_only and "个视频" or "个文件"
-    mp.osd_message("🎬 播放列表共 " .. #file_items .. " " .. file_label .. " [" .. mode_hint .. "]", 3)
+    mp.osd_message(icon_str .. " 播放列表共 " .. #file_items .. " " .. file_label .. " [" .. mode_hint .. "]", 3)
 end
 
 return M

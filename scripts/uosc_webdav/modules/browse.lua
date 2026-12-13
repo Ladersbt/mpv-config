@@ -154,7 +154,8 @@ local function handle_propfind_result(target_url, ctx, ok, res, on_ready)
                 local is_video    = ext_lower and options.video_exts[ext_lower]
                 local is_audio    = ext_lower and options.audio_exts[ext_lower]
                 local is_sub      = ext_lower and options.sub_exts[ext_lower]
-                local icon        = is_video and "🎬" or (is_audio and "🎵" or "📄")
+                -- 专属图标：视频🎬 / 音频🎵 / 字幕💬 / 其他📄
+                local icon        = is_video and "🎬" or (is_audio and "🎵" or (is_sub and "💬" or "📄"))
 
                 table.insert(new_items, {
                     is_dir   = false,
@@ -225,6 +226,13 @@ function M.open_webdav_url(target_url, force_refresh, silent, opts)
     -- 缓存命中分支若提前 return 会留下这个覆盖窗口
     M.cancel_loading()
 
+    if force_refresh then
+        -- 强制刷新父目录时，同步失效该目录前缀下的目录缓存与子文件夹缓存（Subs/ / Audio/ 等），
+        -- 防止曾点进 Subs/ 写入的 dir_cache 遮蔽新字幕
+        utils.invalidate_prefix_cache(state.dir_cache, target_url)
+        utils.invalidate_prefix_cache(state.sub_folder_cache, target_url)
+    end
+
     if not force_refresh and state.dir_cache[target_url] then
         state.cached_dir_items = utils.copy_items(state.dir_cache[target_url].items)
         state.current_loaded_url = target_url
@@ -255,13 +263,18 @@ function M.open_webdav_url(target_url, force_refresh, silent, opts)
         "--connect-timeout", "5",
         "-w", "\n---HTTP_CODE---%{http_code}",
         "-X", "PROPFIND",
-        -- 凭据走 ctx 快照（发起时的那台），不读 state.current_server——
-        -- 与 URL 拼接保持同一来源，结构上保证「凭据跟随 URL」
-        "-u", ctx.user .. ":" .. ctx.pass,
-        "-H", "Depth: 1",
-        "--max-time", "10",
-        target_url
     }
+    if ctx.has_auth then
+        -- 凭据走 ctx 快照（发起时的那台），不读 state.current_server——
+        -- 与 URL 拼接保持同一来源，结构上保证「凭据跟随 URL」；匿名服务器不发 -u
+        table.insert(args, "-u")
+        table.insert(args, ctx.user .. ":" .. ctx.pass)
+    end
+    table.insert(args, "-H")
+    table.insert(args, "Depth: 1")
+    table.insert(args, "--max-time")
+    table.insert(args, "10")
+    table.insert(args, target_url)
 
     loading_gen = loading_gen + 1
     local my_gen = loading_gen
